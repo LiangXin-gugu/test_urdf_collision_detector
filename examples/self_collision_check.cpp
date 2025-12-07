@@ -1,0 +1,1685 @@
+/*
+ * URDF Self-Collision Detection Demo
+ * 
+ * 这个demo展示如何：
+ * 1. 解析URDF文件
+ * 2. 使用RBDL计算正向运动学（给定关节角度）
+ * 3. 使用FCL检测机器人自碰撞（相邻关节不做碰撞检测）
+ */
+
+#include <fstream>
+#include <iostream>
+#include <sstream>
+#include <vector>
+#include <map>
+#include <set>
+#include <cmath>
+#include <limits>
+#include <memory>
+#include <filesystem>
+#include <cstring>
+#include <algorithm>
+#include <cctype>
+#include <tuple>
+#include <cstdint>
+#include <thread>
+#include <chrono>
+
+#ifndef M_PI
+#define M_PI 3.14159265358979323846
+#endif
+
+#include <urdf/model.h>
+#include <urdf/link.h>
+#include <urdf/joint.h>
+#include <urdf/geometry.h>
+
+#include <rbdl/rbdl.h>
+#include <rbdl/rbdl_utils.h>
+#include <rbdl/Kinematics.h>
+
+#include <Eigen/Dense>
+#include <Eigen/Geometry>
+
+#include <fcl/fcl.h>
+#include <fcl/geometry/bvh/BVH_model.h>
+#include <fcl/narrowphase/collision.h>
+#include <fcl/narrowphase/collision_object.h>
+#include <fcl/geometry/shape/box.h>
+#include <fcl/geometry/shape/sphere.h>
+#include <fcl/geometry/shape/cylinder.h>
+#include <fcl/geometry/shape/capsule.h>
+
+#ifdef ENABLE_VISUALIZATION
+#include <GL/gl.h>
+#include <GL/glu.h>
+#ifdef __APPLE__
+#include <GLUT/glut.h>
+#else
+#include <GL/glut.h>
+#endif
+#endif
+
+using namespace RigidBodyDynamics;
+using namespace RigidBodyDynamics::Math;
+// 不使用 using namespace fcl; 以避免 Vector3d 等类型冲突
+
+namespace {
+
+/**
+ * 读取文件内容到字符串
+ */
+std::string ReadFileToString(const std::string& path) {
+  std::ifstream file(path);
+  if (!file.is_open()) {
+    throw std::runtime_error("无法打开文件: " + path);
+  }
+  std::ostringstream buffer;
+  buffer << file.rdbuf();
+  return buffer.str();
+}
+
+/**
+ * 将URDF关节类型转换为RBDL关节
+ */
+Joint GetRBDLJoint(const std::shared_ptr<urdf::Joint>& urdf_joint) {
+  Joint rbdl_joint;
+  
+  if (urdf_joint->type == urdf::JointType::REVOLUTE ||
+      urdf_joint->type == urdf::JointType::CONTINUOUS) {
+    rbdl_joint = Joint(SpatialVector(urdf_joint->axis.x, urdf_joint->axis.y,
+                                     urdf_joint->axis.z, 0., 0., 0.));
+  } else if (urdf_joint->type == urdf::JointType::PRISMATIC) {
+    rbdl_joint = Joint(SpatialVector(0., 0., 0., urdf_joint->axis.x,
+                                     urdf_joint->axis.y, urdf_joint->axis.z));
+  } else if (urdf_joint->type == urdf::JointType::FIXED) {
+    rbdl_joint = Joint(JointTypeFixed);
+  } else {
+    std::ostringstream error_msg;
+    error_msg << "不支持的关节类型: " << urdf_joint->type 
+              << " (关节名称: " << urdf_joint->name << ")";
+    throw std::runtime_error(error_msg.str());
+  }
+  
+  return rbdl_joint;
+}
+
+/**
+ * 从URDF链接创建RBDL Body
+ */
+Body GetRBDLBody(const std::shared_ptr<urdf::Link>& urdf_link, bool is_root_link) {
+  Vector3d link_inertial_position = Vector3d::Zero();
+  Vector3d link_inertial_rpy = Vector3d::Zero();
+  Matrix3d link_inertial_inertia = Matrix3d::Zero();
+  double link_inertial_mass = 0.;
+  
+  if (urdf_link->inertial.has_value()) {
+    const auto& I = urdf_link->inertial.value();
+    link_inertial_mass = I.mass;
+    
+    link_inertial_position.set(
+      I.origin.position.x,
+      I.origin.position.y,
+      I.origin.position.z);
+    
+    if (!is_root_link) {
+      double roll, pitch, yaw;
+      I.origin.rotation.getRpy(roll, pitch, yaw);
+      link_inertial_rpy.set(roll, pitch, yaw);
+      
+      if (roll != 0 || pitch != 0 || yaw != 0) {
+        std::ostringstream error_msg;
+        error_msg << "错误: 链接 '" << urdf_link->name
+                  << "' 的惯性坐标系有旋转，RBDL不支持。";
+        throw std::runtime_error(error_msg.str());
+      }
+    }
+    
+    link_inertial_inertia(0, 0) = I.ixx;
+    link_inertial_inertia(0, 1) = I.ixy;
+    link_inertial_inertia(0, 2) = I.ixz;
+    link_inertial_inertia(1, 0) = I.ixy;
+    link_inertial_inertia(1, 1) = I.iyy;
+    link_inertial_inertia(1, 2) = I.iyz;
+    link_inertial_inertia(2, 0) = I.ixz;
+    link_inertial_inertia(2, 1) = I.iyz;
+    link_inertial_inertia(2, 2) = I.izz;
+  }
+  
+  Body rbdl_body(link_inertial_mass, link_inertial_position,
+                 link_inertial_inertia);
+  
+  return rbdl_body;
+}
+
+/**
+ * 从URDF变换创建RBDL SpatialTransform
+ */
+SpatialTransform GetRBDLTransform(const urdf::Transform& urdf_transform) {
+  Vector3d translation(
+    urdf_transform.position.x,
+    urdf_transform.position.y,
+    urdf_transform.position.z);
+  
+  double roll, pitch, yaw;
+  urdf_transform.rotation.getRpy(roll, pitch, yaw);
+  
+  SpatialTransform transform =
+    Xrotx(roll) * Xroty(pitch) * Xrotz(yaw) * Xtrans(translation);
+  
+  return transform;
+}
+
+/**
+ * 从URDF模型构建RBDL模型
+ */
+void BuildRBDLModelFromURDF(Model& rbdl_model, 
+                           const std::shared_ptr<urdf::UrdfModel>& urdf_model,
+                           bool floating_base = false) {
+  auto root_link = urdf_model->getRoot();
+  if (!root_link) {
+    throw std::runtime_error("无法找到URDF根链接");
+  }
+  
+  Body root_body = GetRBDLBody(root_link, true);
+  Joint root_joint(JointTypeFixed);
+  if (floating_base) {
+    root_joint = JointTypeFloatingBase;
+  }
+  
+  rbdl_model.AppendBody(SpatialTransform(), root_joint, root_body, root_link->name);
+  
+  std::stack<std::shared_ptr<urdf::Link>> link_stack;
+  std::stack<int> joint_index_stack;
+  
+  link_stack.push(root_link);
+  joint_index_stack.push(0);
+  
+  std::vector<std::string> joint_names;
+  
+  while (!link_stack.empty()) {
+    auto cur_link = link_stack.top();
+    int joint_idx = joint_index_stack.top();
+    
+    if (joint_idx < static_cast<int>(cur_link->child_joints.size())) {
+      auto cur_joint = cur_link->child_joints[joint_idx];
+      
+      joint_index_stack.pop();
+      joint_index_stack.push(joint_idx + 1);
+      
+      auto child_link = urdf_model->getLink(cur_joint->child_link_name);
+      if (!child_link) {
+        std::ostringstream error_msg;
+        error_msg << "错误: 找不到子链接 '" << cur_joint->child_link_name << "'";
+        throw std::runtime_error(error_msg.str());
+      }
+      
+      link_stack.push(child_link);
+      joint_index_stack.push(0);
+      
+      joint_names.push_back(cur_joint->name);
+    } else {
+      link_stack.pop();
+      joint_index_stack.pop();
+    }
+  }
+  
+  for (const auto& joint_name : joint_names) {
+    auto urdf_joint = urdf_model->getJoint(joint_name);
+    if (!urdf_joint) {
+      std::ostringstream error_msg;
+      error_msg << "错误: 找不到关节 '" << joint_name << "'";
+      throw std::runtime_error(error_msg.str());
+    }
+    
+    auto urdf_parent = urdf_model->getLink(urdf_joint->parent_link_name);
+    auto urdf_child = urdf_model->getLink(urdf_joint->child_link_name);
+    
+    if (!urdf_parent || !urdf_child) {
+      std::ostringstream error_msg;
+      error_msg << "错误: 找不到关节 '" << joint_name << "' 的父链接或子链接";
+      throw std::runtime_error(error_msg.str());
+    }
+    
+    unsigned int parent_id = rbdl_model.GetBodyId(urdf_parent->name.c_str());
+    if (parent_id == std::numeric_limits<unsigned int>::max()) {
+      std::ostringstream error_msg;
+      error_msg << "错误: 找不到父链接 '" << urdf_parent->name 
+                << "' 的RBDL ID";
+      throw std::runtime_error(error_msg.str());
+    }
+    
+    if (rbdl_model.GetBodyId(urdf_child->name.c_str()) != 
+        std::numeric_limits<unsigned int>::max()) {
+      continue;
+    }
+    
+    Joint rbdl_joint = GetRBDLJoint(urdf_joint);
+    SpatialTransform joint_frame = GetRBDLTransform(urdf_joint->parent_to_joint_transform);
+    Body rbdl_body = GetRBDLBody(urdf_child, false);
+    
+    rbdl_model.AddBody(parent_id, joint_frame, rbdl_joint,
+                      rbdl_body, urdf_child->name);
+  }
+}
+
+/**
+ * 解析URDF中的package://路径
+ * 将 package://meshes/file.STL 转换为实际文件路径
+ */
+std::string ResolveURDFMeshPath(const std::string& urdf_path, 
+                                 const std::string& mesh_filename) {
+  std::string resolved_path = mesh_filename;
+  
+  // 处理 package:// 路径
+  if (mesh_filename.find("package://") == 0) {
+    // 移除 package:// 前缀
+    std::string relative_path = mesh_filename.substr(10);
+    
+    // 获取 URDF 文件所在目录
+    std::filesystem::path urdf_file_path(urdf_path);
+    std::filesystem::path urdf_dir = urdf_file_path.parent_path();
+    
+    // 组合路径
+    resolved_path = (urdf_dir / relative_path).string();
+  } else if (mesh_filename.find("://") == std::string::npos) {
+    // 相对路径，相对于URDF文件所在目录
+    std::filesystem::path urdf_file_path(urdf_path);
+    std::filesystem::path urdf_dir = urdf_file_path.parent_path();
+    resolved_path = (urdf_dir / mesh_filename).string();
+  }
+  
+  return resolved_path;
+}
+
+/**
+ * 加载STL文件（支持二进制和ASCII格式）
+ */
+bool LoadSTLFile(const std::string& filename,
+                 std::vector<fcl::Vector3d>& vertices,
+                 std::vector<fcl::Triangle>& triangles) {
+  vertices.clear();
+  triangles.clear();
+  
+  std::ifstream file(filename, std::ios::binary);
+  if (!file.is_open()) {
+    std::cerr << "错误: 无法打开STL文件: " << filename << std::endl;
+    return false;
+  }
+  
+  // 读取文件开头，检测是否为ASCII格式
+  char header[80];
+  file.read(header, 80);
+  
+  // 检查是否包含 "solid" 关键字（ASCII STL的特征）
+  bool is_ascii = false;
+  std::string header_str(header, 80);
+  
+  // 移除非打印字符，检查是否为ASCII
+  bool all_printable = true;
+  for (size_t i = 0; i < 80 && i < header_str.length(); ++i) {
+    if (header_str[i] != 0 && !std::isprint(static_cast<unsigned char>(header_str[i]))) {
+      all_printable = false;
+      break;
+    }
+  }
+  
+  if (all_printable) {
+    // 转换为小写并检查
+    std::string header_lower = header_str;
+    std::transform(header_lower.begin(), header_lower.end(), header_lower.begin(), ::tolower);
+    if (header_lower.find("solid") == 0) {
+      is_ascii = true;
+    }
+  }
+  
+  file.close();
+  
+  if (is_ascii) {
+    // ASCII格式（简化实现，实际可能需要更完善的解析）
+    std::cerr << "警告: ASCII STL格式暂不完全支持，跳过: " << filename << std::endl;
+    return false;
+  }
+  
+  // 二进制格式解析
+  file.open(filename, std::ios::binary);
+  if (!file.is_open()) {
+    return false;
+  }
+  
+  // 跳过80字节头部
+  file.seekg(80, std::ios::beg);
+  
+  // 读取三角形数量
+  uint32_t num_triangles = 0;
+  file.read(reinterpret_cast<char*>(&num_triangles), sizeof(uint32_t));
+  
+  // 检查文件大小是否合理
+  file.seekg(0, std::ios::end);
+  std::streampos file_size = file.tellg();
+  std::streampos expected_size = 80 + 4 + num_triangles * 50;
+  
+  if (num_triangles == 0 || num_triangles > 10000000 || file_size < expected_size) {
+    // 可能是ASCII格式或者文件损坏
+    std::cerr << "警告: STL文件可能不是二进制格式或已损坏: " << filename 
+              << " (三角形数: " << num_triangles << ", 文件大小: " << file_size << ")" << std::endl;
+    file.close();
+    return false;
+  }
+  
+  // 回到三角形数据开始位置
+  file.seekg(84, std::ios::beg);
+  
+  // 存储顶点索引映射
+  std::map<std::tuple<float, float, float>, size_t> vertex_map;
+  size_t vertex_count = 0;
+  
+  // 读取每个三角形
+  for (uint32_t i = 0; i < num_triangles; ++i) {
+    // 读取法线（12字节，不使用）
+    float normal[3];
+    file.read(reinterpret_cast<char*>(normal), 12);
+    
+    // 读取三个顶点
+    float v0[3], v1[3], v2[3];
+    file.read(reinterpret_cast<char*>(v0), 12);
+    file.read(reinterpret_cast<char*>(v1), 12);
+    file.read(reinterpret_cast<char*>(v2), 12);
+    
+    // 跳过属性字节（2字节）
+    file.seekg(2, std::ios::cur);
+    
+    // 添加顶点（去重）
+    auto add_vertex = [&](float x, float y, float z) -> size_t {
+      // 使用小的容差进行去重
+      const float eps = 1e-6f;
+      auto key = std::make_tuple(
+        std::round(x / eps) * eps,
+        std::round(y / eps) * eps,
+        std::round(z / eps) * eps
+      );
+      
+      auto it = vertex_map.find(key);
+      if (it != vertex_map.end()) {
+        return it->second;
+      }
+      
+      size_t idx = vertex_count++;
+      vertices.push_back(fcl::Vector3d(x, y, z));
+      vertex_map[key] = idx;
+      return idx;
+    };
+    
+    size_t idx0 = add_vertex(v0[0], v0[1], v0[2]);
+    size_t idx1 = add_vertex(v1[0], v1[1], v1[2]);
+    size_t idx2 = add_vertex(v2[0], v2[1], v2[2]);
+    
+    // 添加三角形
+    fcl::Triangle tri;
+    tri[0] = idx0;
+    tri[1] = idx1;
+    tri[2] = idx2;
+    triangles.push_back(tri);
+  }
+  
+  file.close();
+  
+  if (vertices.empty() || triangles.empty()) {
+    std::cerr << "警告: STL文件未包含有效的几何数据: " << filename << std::endl;
+    return false;
+  }
+  
+  return true;
+}
+
+/**
+ * 从STL文件创建FCL BVH模型
+ */
+std::shared_ptr<fcl::BVHModel<fcl::OBBRSSd>> CreateBVHModelFromSTL(
+    const std::string& filename,
+    const urdf::Vector3& scale) {
+  std::vector<fcl::Vector3d> vertices;
+  std::vector<fcl::Triangle> triangles;
+  
+  if (!LoadSTLFile(filename, vertices, triangles)) {
+    return nullptr;
+  }
+  
+  // 应用scale
+  if (scale.x != 1.0 || scale.y != 1.0 || scale.z != 1.0) {
+    for (auto& v : vertices) {
+      v[0] *= scale.x;
+      v[1] *= scale.y;
+      v[2] *= scale.z;
+    }
+  }
+  
+  // 创建BVH模型
+  auto model = std::make_shared<fcl::BVHModel<fcl::OBBRSSd>>();
+  model->beginModel();
+  model->addSubModel(vertices, triangles);
+  model->endModel();
+  
+  return model;
+}
+
+/**
+ * 将URDF几何体转换为FCL几何体
+ */
+std::shared_ptr<fcl::CollisionGeometryd> ConvertURDFGeometryToFCL(
+    const std::shared_ptr<urdf::Geometry>& urdf_geom,
+    const std::string& urdf_file_path = "") {
+  
+  if (!urdf_geom) {
+    return nullptr;
+  }
+  
+  switch (urdf_geom->type) {
+    case urdf::GeometryType::SPHERE: {
+      auto sphere = std::dynamic_pointer_cast<urdf::Sphere>(urdf_geom);
+      if (sphere) {
+        return std::make_shared<fcl::Sphered>(sphere->radius);
+      }
+      break;
+    }
+    case urdf::GeometryType::BOX: {
+      auto box = std::dynamic_pointer_cast<urdf::Box>(urdf_geom);
+      if (box) {
+        fcl::Vector3d size(box->dim.x, box->dim.y, box->dim.z);
+        return std::make_shared<fcl::Boxd>(size);
+      }
+      break;
+    }
+    case urdf::GeometryType::CYLINDER: {
+      auto cylinder = std::dynamic_pointer_cast<urdf::Cylinder>(urdf_geom);
+      if (cylinder) {
+        return std::make_shared<fcl::Cylinderd>(cylinder->radius, cylinder->length);
+      }
+      break;
+    }
+    case urdf::GeometryType::CAPSULE: {
+      auto capsule = std::dynamic_pointer_cast<urdf::Capsule>(urdf_geom);
+      if (capsule) {
+        return std::make_shared<fcl::Capsuled>(capsule->radius, capsule->length);
+      }
+      break;
+    }
+    case urdf::GeometryType::MESH: {
+      auto mesh = std::dynamic_pointer_cast<urdf::Mesh>(urdf_geom);
+      if (mesh) {
+        // 解析mesh文件路径
+        std::string mesh_path = ResolveURDFMeshPath(urdf_file_path, mesh->filename);
+        
+        // 检查文件扩展名
+        std::filesystem::path path_obj(mesh_path);
+        std::string ext = path_obj.extension().string();
+        
+        // 转换为小写
+        std::transform(ext.begin(), ext.end(), ext.begin(), ::tolower);
+        
+        if (ext == ".stl" || ext == ".STL") {
+          // 加载STL文件并创建BVH模型
+          auto bvh_model = CreateBVHModelFromSTL(mesh_path, mesh->scale);
+          if (bvh_model && bvh_model->num_tris > 0) {
+            std::cout << "成功加载STL mesh: " << mesh_path 
+                      << " (顶点数: " << bvh_model->num_vertices
+                      << ", 三角形数: " << bvh_model->num_tris << ")" << std::endl;
+            return std::shared_ptr<fcl::CollisionGeometryd>(bvh_model);
+          } else {
+            std::cerr << "警告: 无法加载STL文件: " << mesh_path << std::endl;
+          }
+        } else {
+          std::cerr << "警告: 不支持的mesh文件格式: " << ext 
+                    << " (仅支持STL格式)" << std::endl;
+        }
+        
+        // 如果加载失败，使用占位box
+        fcl::Vector3d size(0.01, 0.01, 0.01);
+        return std::make_shared<fcl::Boxd>(size);
+      }
+      break;
+    }
+    default:
+      std::cerr << "警告: 未知的几何体类型" << std::endl;
+      break;
+  }
+  
+  return nullptr;
+}
+
+/**
+ * 将URDF变换转换为FCL变换
+ */
+fcl::Transform3d ConvertURDFTransformToFCL(const urdf::Transform& urdf_tf) {
+  fcl::Vector3d translation(
+    urdf_tf.position.x,
+    urdf_tf.position.y,
+    urdf_tf.position.z);
+  
+  double roll, pitch, yaw;
+  urdf_tf.rotation.getRpy(roll, pitch, yaw);
+  
+  // 创建旋转矩阵（使用 Eigen 的 AngleAxis）
+  Eigen::Matrix3d rotation;
+  rotation = Eigen::AngleAxisd(yaw, Eigen::Vector3d::UnitZ()) *
+             Eigen::AngleAxisd(pitch, Eigen::Vector3d::UnitY()) *
+             Eigen::AngleAxisd(roll, Eigen::Vector3d::UnitX());
+  
+  fcl::Transform3d fcl_tf;
+  fcl_tf.linear() = rotation;
+  fcl_tf.translation() = translation;
+  
+  return fcl_tf;
+}
+
+/**
+ * 将RBDL位姿转换为FCL变换
+ * 
+ * RBDL的CalcBodyWorldOrientation返回的旋转矩阵是从base到body的旋转矩阵R_base_to_body
+ * RBDL的CalcBodyToBaseCoordinates返回body原点在base坐标系中的位置
+ * 
+ * FCL的Transform3d用于将局部坐标系的点变换到世界坐标系：
+ * world_point = transform * local_point
+ * 即：world_point = transform.linear() * local_point + transform.translation()
+ * 
+ * 所以transform.linear()应该是从局部坐标系到世界坐标系的旋转矩阵。
+ * 对于body坐标系，应该是从body到base的旋转矩阵R_body_to_base。
+ * 
+ * 由于 R_body_to_base = (R_base_to_body)^T（旋转矩阵是正交的，逆=转置）
+ * 所以需要转置orientation矩阵。
+ */
+fcl::Transform3d ConvertRBDLPoseToFCL(const Vector3d& position, const Matrix3d& orientation) {
+  fcl::Transform3d fcl_tf;
+  
+  // 关键理解：
+  // RBDL的CalcBodyWorldOrientation返回X_base[body_id].E，这是从base到body的旋转矩阵
+  // 用于将base坐标系的向量变换到body坐标系：v_body = E * v_base
+  //
+  // FCL Transform3d用于将局部坐标系的点变换到世界坐标系：
+  // world_point = transform.linear() * local_point + transform.translation()
+  //
+  // 对于body坐标系，我们需要：
+  // base_point = R_body_to_base * body_point + t_base
+  //
+  // 由于 R_body_to_base = (R_base_to_body)^T = orientation^T
+  // 所以应该使用转置
+  fcl_tf.linear() = orientation.transpose();
+  fcl_tf.translation() = position;
+  return fcl_tf;
+}
+
+#ifdef ENABLE_VISUALIZATION
+
+// ========== 交互式可视化全局变量 ==========
+namespace {
+  // 机器人数据
+  std::map<std::string, std::vector<std::shared_ptr<fcl::CollisionObjectd>>> g_link_collision_objects;
+  fcl::Vector3d g_robot_center;
+  double g_robot_max_size = 1.0;
+  
+  // 相机状态
+  double g_camera_angle_x = 0.0;  // 水平旋转角度（弧度）
+  double g_camera_angle_y = 0.5;  // 垂直旋转角度（弧度）
+  double g_camera_distance = 2.0;  // 相机距离
+  double g_camera_distance_min = 0.1;
+  double g_camera_distance_max = 100.0;
+  
+  // 鼠标状态
+  int g_mouse_button = -1;
+  int g_mouse_x = 0;
+  int g_mouse_y = 0;
+  
+  // 窗口大小
+  int g_window_width = 1920;
+  int g_window_height = 1080;
+  
+  // 保存图片相关
+  std::string g_save_image_path;
+  bool g_image_saved = false;
+}
+
+/**
+ * 绘制BVH mesh模型
+ */
+void DrawBVHMesh(const fcl::BVHModel<fcl::OBBRSSd>& model, 
+                 const fcl::Transform3d& tf, 
+                 float r, float g, float b) {
+  glPushMatrix();
+  
+  // 应用变换
+  Eigen::Matrix3d rot = tf.rotation();
+  fcl::Vector3d trans = tf.translation();
+  
+  GLfloat matrix[16];
+  matrix[0] = rot(0,0); matrix[4] = rot(0,1); matrix[8] = rot(0,2); matrix[12] = trans[0];
+  matrix[1] = rot(1,0); matrix[5] = rot(1,1); matrix[9] = rot(1,2); matrix[13] = trans[1];
+  matrix[2] = rot(2,0); matrix[6] = rot(2,1); matrix[10] = rot(2,2); matrix[14] = trans[2];
+  matrix[3] = 0; matrix[7] = 0; matrix[11] = 0; matrix[15] = 1;
+  
+  glMultMatrixf(matrix);
+  
+  glColor3f(r, g, b);
+  glBegin(GL_TRIANGLES);
+  for (size_t i = 0; i < model.num_tris; ++i) {
+    const fcl::Triangle& tri = model.tri_indices[i];
+    for (int j = 0; j < 3; ++j) {
+      const fcl::Vector3d& v = model.vertices[tri[j]];
+      glVertex3d(v[0], v[1], v[2]);
+    }
+  }
+  glEnd();
+  
+  glPopMatrix();
+}
+
+/**
+ * 绘制Box
+ */
+void DrawBox(const fcl::Boxd& box, const fcl::Transform3d& tf, float r, float g, float b) {
+  glPushMatrix();
+  
+  Eigen::Matrix3d rot = tf.rotation();
+  fcl::Vector3d trans = tf.translation();
+  
+  GLfloat matrix[16];
+  matrix[0] = rot(0,0); matrix[4] = rot(0,1); matrix[8] = rot(0,2); matrix[12] = trans[0];
+  matrix[1] = rot(1,0); matrix[5] = rot(1,1); matrix[9] = rot(1,2); matrix[13] = trans[1];
+  matrix[2] = rot(2,0); matrix[6] = rot(2,1); matrix[10] = rot(2,2); matrix[14] = trans[2];
+  matrix[3] = 0; matrix[7] = 0; matrix[11] = 0; matrix[15] = 1;
+  
+  glMultMatrixf(matrix);
+  
+  glColor3f(r, g, b);
+  
+  double x = box.side[0] * 0.5;
+  double y = box.side[1] * 0.5;
+  double z = box.side[2] * 0.5;
+  
+  // 绘制box的各个面
+  glBegin(GL_QUADS);
+  
+  // 前面
+  glNormal3d(0, 0, 1);
+  glVertex3d(-x, -y, z);
+  glVertex3d(x, -y, z);
+  glVertex3d(x, y, z);
+  glVertex3d(-x, y, z);
+  
+  // 后面
+  glNormal3d(0, 0, -1);
+  glVertex3d(-x, -y, -z);
+  glVertex3d(-x, y, -z);
+  glVertex3d(x, y, -z);
+  glVertex3d(x, -y, -z);
+  
+  // 左面
+  glNormal3d(-1, 0, 0);
+  glVertex3d(-x, -y, -z);
+  glVertex3d(-x, -y, z);
+  glVertex3d(-x, y, z);
+  glVertex3d(-x, y, -z);
+  
+  // 右面
+  glNormal3d(1, 0, 0);
+  glVertex3d(x, -y, -z);
+  glVertex3d(x, y, -z);
+  glVertex3d(x, y, z);
+  glVertex3d(x, -y, z);
+  
+  // 上面
+  glNormal3d(0, 1, 0);
+  glVertex3d(-x, y, -z);
+  glVertex3d(-x, y, z);
+  glVertex3d(x, y, z);
+  glVertex3d(x, y, -z);
+  
+  // 下面
+  glNormal3d(0, -1, 0);
+  glVertex3d(-x, -y, -z);
+  glVertex3d(x, -y, -z);
+  glVertex3d(x, -y, z);
+  glVertex3d(-x, -y, z);
+  
+  glEnd();
+  
+  glPopMatrix();
+}
+
+/**
+ * 绘制Sphere
+ */
+void DrawSphere(const fcl::Sphered& sphere, const fcl::Transform3d& tf, float r, float g, float b) {
+  glPushMatrix();
+  
+  Eigen::Matrix3d rot = tf.rotation();
+  fcl::Vector3d trans = tf.translation();
+  
+  GLfloat matrix[16];
+  matrix[0] = rot(0,0); matrix[4] = rot(0,1); matrix[8] = rot(0,2); matrix[12] = trans[0];
+  matrix[1] = rot(1,0); matrix[5] = rot(1,1); matrix[9] = rot(1,2); matrix[13] = trans[1];
+  matrix[2] = rot(2,0); matrix[6] = rot(2,1); matrix[10] = rot(2,2); matrix[14] = trans[2];
+  matrix[3] = 0; matrix[7] = 0; matrix[11] = 0; matrix[15] = 1;
+  
+  glMultMatrixf(matrix);
+  
+  glColor3f(r, g, b);
+  
+  GLUquadricObj* quadric = gluNewQuadric();
+  gluSphere(quadric, sphere.radius, 32, 32);
+  gluDeleteQuadric(quadric);
+  
+  glPopMatrix();
+}
+
+/**
+ * 绘制Cylinder
+ */
+void DrawCylinder(const fcl::Cylinderd& cylinder, const fcl::Transform3d& tf, float r, float g, float b) {
+  glPushMatrix();
+  
+  Eigen::Matrix3d rot = tf.rotation();
+  fcl::Vector3d trans = tf.translation();
+  
+  GLfloat matrix[16];
+  matrix[0] = rot(0,0); matrix[4] = rot(0,1); matrix[8] = rot(0,2); matrix[12] = trans[0];
+  matrix[1] = rot(1,0); matrix[5] = rot(1,1); matrix[9] = rot(1,2); matrix[13] = trans[1];
+  matrix[2] = rot(2,0); matrix[6] = rot(2,1); matrix[10] = rot(2,2); matrix[14] = trans[2];
+  matrix[3] = 0; matrix[7] = 0; matrix[11] = 0; matrix[15] = 1;
+  
+  glMultMatrixf(matrix);
+  
+  // 旋转使圆柱体沿着Z轴
+  glRotated(90, 1, 0, 0);
+  
+  glColor3f(r, g, b);
+  
+  GLUquadricObj* quadric = gluNewQuadric();
+  gluCylinder(quadric, cylinder.radius, cylinder.radius, cylinder.lz, 32, 1);
+  gluDeleteQuadric(quadric);
+  
+  glPopMatrix();
+}
+
+/**
+ * 绘制Capsule
+ */
+void DrawCapsule(const fcl::Capsuled& capsule, const fcl::Transform3d& tf, float r, float g, float b) {
+  glPushMatrix();
+  
+  Eigen::Matrix3d rot = tf.rotation();
+  fcl::Vector3d trans = tf.translation();
+  
+  GLfloat matrix[16];
+  matrix[0] = rot(0,0); matrix[4] = rot(0,1); matrix[8] = rot(0,2); matrix[12] = trans[0];
+  matrix[1] = rot(1,0); matrix[5] = rot(1,1); matrix[9] = rot(1,2); matrix[13] = trans[1];
+  matrix[2] = rot(2,0); matrix[6] = rot(2,1); matrix[10] = rot(2,2); matrix[14] = trans[2];
+  matrix[3] = 0; matrix[7] = 0; matrix[11] = 0; matrix[15] = 1;
+  
+  glMultMatrixf(matrix);
+  
+  // 旋转使胶囊沿着Z轴
+  glRotated(90, 1, 0, 0);
+  
+  glColor3f(r, g, b);
+  
+  GLUquadricObj* quadric = gluNewQuadric();
+  double half_length = capsule.lz * 0.5;
+  
+  // 绘制圆柱部分
+  gluCylinder(quadric, capsule.radius, capsule.radius, capsule.lz, 32, 1);
+  
+  // 绘制上端半球
+  glPushMatrix();
+  glTranslated(0, 0, half_length);
+  gluSphere(quadric, capsule.radius, 32, 16);
+  glPopMatrix();
+  
+  // 绘制下端半球
+  glPushMatrix();
+  glTranslated(0, 0, -half_length);
+  gluSphere(quadric, capsule.radius, 32, 16);
+  glPopMatrix();
+  
+  gluDeleteQuadric(quadric);
+  
+  glPopMatrix();
+}
+
+/**
+ * 绘制几何体（根据类型调用相应的绘制函数）
+ */
+void DrawGeometry(const std::shared_ptr<const fcl::CollisionGeometryd>& geom,
+                  const fcl::Transform3d& tf,
+                  float r, float g, float b) {
+  if (!geom) return;
+  
+  // 使用 NODE_TYPE 来区分几何体类型
+  fcl::NODE_TYPE node_type = geom->getNodeType();
+  
+  switch (node_type) {
+    case fcl::GEOM_BOX: {
+      auto box = std::dynamic_pointer_cast<const fcl::Boxd>(geom);
+      if (box) {
+        DrawBox(*box, tf, r, g, b);
+      }
+      break;
+    }
+    case fcl::GEOM_SPHERE: {
+      auto sphere = std::dynamic_pointer_cast<const fcl::Sphered>(geom);
+      if (sphere) {
+        DrawSphere(*sphere, tf, r, g, b);
+      }
+      break;
+    }
+    case fcl::GEOM_CYLINDER: {
+      auto cylinder = std::dynamic_pointer_cast<const fcl::Cylinderd>(geom);
+      if (cylinder) {
+        DrawCylinder(*cylinder, tf, r, g, b);
+      }
+      break;
+    }
+    case fcl::GEOM_CAPSULE: {
+      auto capsule = std::dynamic_pointer_cast<const fcl::Capsuled>(geom);
+      if (capsule) {
+        DrawCapsule(*capsule, tf, r, g, b);
+      }
+      break;
+    }
+    default:
+      // 检查是否是BVH模型（mesh）
+      if (geom->getObjectType() == fcl::OT_BVH) {
+        auto bvh = std::dynamic_pointer_cast<const fcl::BVHModel<fcl::OBBRSSd>>(geom);
+        if (bvh && bvh->num_tris > 0) {
+          DrawBVHMesh(*bvh, tf, r, g, b);
+        }
+      }
+      break;
+  }
+}
+
+/**
+ * 保存截图到PPM文件
+ */
+void SaveScreenshot(const char* filename, int width, int height) {
+  // 确保所有绘制命令都已执行
+  glFinish();
+  
+  unsigned char* pixels = new unsigned char[width * height * 3];
+  glReadPixels(0, 0, width, height, GL_RGB, GL_UNSIGNED_BYTE, pixels);
+  
+  // 检查文件扩展名，如果是.png则保存为PPM但提示用户
+  std::string filename_str(filename);
+  std::string ext = filename_str.substr(filename_str.find_last_of("."));
+  std::transform(ext.begin(), ext.end(), ext.begin(), ::tolower);
+  
+  std::string output_file = filename_str;
+  if (ext == ".png") {
+    // 如果用户指定了.png，我们保存为PPM但使用.ppm扩展名
+    output_file = filename_str.substr(0, filename_str.find_last_of(".")) + ".ppm";
+    std::cout << "注意: OpenGL直接保存为PPM格式，已保存为: " << output_file << std::endl;
+    std::cout << "      可以使用以下命令转换为PNG: convert " << output_file << " " << filename_str << std::endl;
+  }
+  
+  // 保存为PPM格式
+  std::ofstream file(output_file, std::ios::binary);
+  if (!file.is_open()) {
+    std::cerr << "错误: 无法打开文件进行写入: " << output_file << std::endl;
+    delete[] pixels;
+    return;
+  }
+  
+  file << "P6\n" << width << " " << height << "\n255\n";
+  
+  // 垂直翻转（OpenGL原点在左下，PPM原点在左上）
+  for (int y = height - 1; y >= 0; --y) {
+    file.write((char*)(pixels + y * width * 3), width * 3);
+  }
+  
+  file.close();
+  delete[] pixels;
+  
+  std::cout << "截图已保存到: " << output_file << std::endl;
+}
+
+/**
+ * 计算所有链接的边界框，用于自动调整相机视角
+ */
+void ComputeRobotBounds(
+    const std::map<std::string, std::vector<std::shared_ptr<fcl::CollisionObjectd>>>& link_collision_objects,
+    fcl::Vector3d& min_bound,
+    fcl::Vector3d& max_bound) {
+  
+  if (link_collision_objects.empty()) {
+    min_bound = fcl::Vector3d(-1, -1, -1);
+    max_bound = fcl::Vector3d(1, 1, 1);
+    return;
+  }
+  
+  bool first = true;
+  
+  for (const auto& [link_name, objects] : link_collision_objects) {
+    for (const auto& obj : objects) {
+      fcl::AABBd aabb = obj->getAABB();
+      
+      if (first) {
+        min_bound = aabb.min_;
+        max_bound = aabb.max_;
+        first = false;
+      } else {
+        min_bound = min_bound.cwiseMin(aabb.min_);
+        max_bound = max_bound.cwiseMax(aabb.max_);
+      }
+    }
+  }
+}
+
+/**
+ * 渲染机器人并保存图片
+ */
+void RenderAndSaveRobotImage(
+    const std::map<std::string, std::vector<std::shared_ptr<fcl::CollisionObjectd>>>& link_collision_objects,
+    const std::string& output_filename,
+    int image_width = 1920,
+    int image_height = 1080) {
+  
+  // 初始化OpenGL
+  int argc = 1;
+  char* argv[] = {(char*)"self_collision_check"};
+  glutInit(&argc, argv);
+  
+  // 使用双缓冲模式，渲染后交换缓冲区
+  glutInitDisplayMode(GLUT_RGB | GLUT_DEPTH | GLUT_DOUBLE);
+  glutInitWindowSize(image_width, image_height);
+  glutInitWindowPosition(0, 0);
+  
+  // 创建窗口（可能需要窗口可见才能正确渲染）
+  int window_id = glutCreateWindow("Robot Visualization");
+  
+  glEnable(GL_DEPTH_TEST);
+  glClearColor(1.0, 1.0, 1.0, 1.0);  // 白色背景
+  
+  // 清除屏幕
+  glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+  
+  // 设置投影矩阵
+  glMatrixMode(GL_PROJECTION);
+  glLoadIdentity();
+  gluPerspective(45.0, (double)image_width / image_height, 0.1, 1000.0);
+  
+  // 设置模型视图矩阵
+  glMatrixMode(GL_MODELVIEW);
+  glLoadIdentity();
+  
+  // 计算机器人边界框
+  fcl::Vector3d min_bound, max_bound;
+  ComputeRobotBounds(link_collision_objects, min_bound, max_bound);
+  
+  // 计算中心点和尺寸
+  fcl::Vector3d center = (min_bound + max_bound) * 0.5;
+  fcl::Vector3d size = max_bound - min_bound;
+  double max_size = std::max({size[0], size[1], size[2]});
+  
+  // 计算相机位置（从斜上方看向中心）
+  double camera_distance = max_size * 2.0;
+  double camera_x = center[0] + camera_distance * 0.7;
+  double camera_y = center[1] + camera_distance * 0.7;
+  double camera_z = center[2] + camera_distance * 0.5;
+  
+  gluLookAt(camera_x, camera_y, camera_z,  // 相机位置
+            center[0], center[1], center[2],  // 看向的点
+            0, 0, 1);  // 上方向
+  
+  // 启用光照
+  glEnable(GL_LIGHTING);
+  glEnable(GL_LIGHT0);
+  
+  GLfloat light_pos[4] = {static_cast<GLfloat>(camera_x), 
+                          static_cast<GLfloat>(camera_y), 
+                          static_cast<GLfloat>(camera_z), 1.0f};
+  glLightfv(GL_LIGHT0, GL_POSITION, light_pos);
+  
+  GLfloat light_ambient[4] = {0.3f, 0.3f, 0.3f, 1.0f};
+  GLfloat light_diffuse[4] = {0.7f, 0.7f, 0.7f, 1.0f};
+  glLightfv(GL_LIGHT0, GL_AMBIENT, light_ambient);
+  glLightfv(GL_LIGHT0, GL_DIFFUSE, light_diffuse);
+  
+  glEnable(GL_COLOR_MATERIAL);
+  glColorMaterial(GL_FRONT_AND_BACK, GL_AMBIENT_AND_DIFFUSE);
+  
+  // 绘制坐标轴
+  glDisable(GL_LIGHTING);
+  glLineWidth(2.0);
+  glBegin(GL_LINES);
+  glColor3f(1, 0, 0); glVertex3d(0, 0, 0); glVertex3d(max_size * 0.1, 0, 0);  // X轴 - 红色
+  glColor3f(0, 1, 0); glVertex3d(0, 0, 0); glVertex3d(0, max_size * 0.1, 0);  // Y轴 - 绿色
+  glColor3f(0, 0, 1); glVertex3d(0, 0, 0); glVertex3d(0, 0, max_size * 0.1);  // Z轴 - 蓝色
+  glEnd();
+  glLineWidth(1.0);
+  glEnable(GL_LIGHTING);
+  
+  // 绘制所有链接
+  std::vector<float> colors = {
+    0.8f, 0.2f, 0.2f,  // 红色
+    0.2f, 0.8f, 0.2f,  // 绿色
+    0.2f, 0.2f, 0.8f,  // 蓝色
+    0.8f, 0.8f, 0.2f,  // 黄色
+    0.8f, 0.2f, 0.8f,  // 紫色
+    0.2f, 0.8f, 0.8f,  // 青色
+  };
+  
+  int color_idx = 0;
+  for (const auto& [link_name, objects] : link_collision_objects) {
+    float r = colors[color_idx % (colors.size() / 3) * 3];
+    float g = colors[color_idx % (colors.size() / 3) * 3 + 1];
+    float b = colors[color_idx % (colors.size() / 3) * 3 + 2];
+    color_idx++;
+    
+    for (const auto& obj : objects) {
+      DrawGeometry(obj->collisionGeometry(), obj->getTransform(), r, g, b);
+    }
+  }
+  
+  // 确保所有渲染命令都执行完成
+  glFlush();
+  
+  // 交换缓冲区（双缓冲模式下必须）
+  glutSwapBuffers();
+  
+  // 等待一帧时间，确保缓冲区交换完成
+  glFinish();
+  
+  // 保存截图
+  SaveScreenshot(output_filename.c_str(), image_width, image_height);
+  
+  // 清理资源
+  glutDestroyWindow(window_id);
+  
+  // 给系统一点时间处理窗口销毁
+  std::this_thread::sleep_for(std::chrono::milliseconds(100));
+}
+
+/**
+ * 显示回调函数 - 渲染场景
+ */
+void DisplayCallback() {
+  glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+  
+  // 设置投影矩阵
+  glMatrixMode(GL_PROJECTION);
+  glLoadIdentity();
+  gluPerspective(45.0, (double)g_window_width / g_window_height, 0.1, 1000.0);
+  
+  // 设置模型视图矩阵
+  glMatrixMode(GL_MODELVIEW);
+  glLoadIdentity();
+  
+  // 计算相机位置（球坐标系）
+  double camera_x = g_robot_center[0] + g_camera_distance * cos(g_camera_angle_y) * cos(g_camera_angle_x);
+  double camera_y = g_robot_center[1] + g_camera_distance * cos(g_camera_angle_y) * sin(g_camera_angle_x);
+  double camera_z = g_robot_center[2] + g_camera_distance * sin(g_camera_angle_y);
+  
+  gluLookAt(camera_x, camera_y, camera_z,  // 相机位置
+            g_robot_center[0], g_robot_center[1], g_robot_center[2],  // 看向的点
+            0, 0, 1);  // 上方向
+  
+  // 启用光照
+  glEnable(GL_LIGHTING);
+  glEnable(GL_LIGHT0);
+  
+  GLfloat light_pos[4] = {static_cast<GLfloat>(camera_x), 
+                          static_cast<GLfloat>(camera_y), 
+                          static_cast<GLfloat>(camera_z), 1.0f};
+  glLightfv(GL_LIGHT0, GL_POSITION, light_pos);
+  
+  GLfloat light_ambient[4] = {0.3f, 0.3f, 0.3f, 1.0f};
+  GLfloat light_diffuse[4] = {0.7f, 0.7f, 0.7f, 1.0f};
+  glLightfv(GL_LIGHT0, GL_AMBIENT, light_ambient);
+  glLightfv(GL_LIGHT0, GL_DIFFUSE, light_diffuse);
+  
+  glEnable(GL_COLOR_MATERIAL);
+  glColorMaterial(GL_FRONT_AND_BACK, GL_AMBIENT_AND_DIFFUSE);
+  
+  // 绘制坐标轴
+  glDisable(GL_LIGHTING);
+  glLineWidth(2.0);
+  glBegin(GL_LINES);
+  glColor3f(1, 0, 0); 
+  glVertex3d(g_robot_center[0], g_robot_center[1], g_robot_center[2]); 
+  glVertex3d(g_robot_center[0] + g_robot_max_size * 0.1, g_robot_center[1], g_robot_center[2]);  // X轴 - 红色
+  glColor3f(0, 1, 0); 
+  glVertex3d(g_robot_center[0], g_robot_center[1], g_robot_center[2]); 
+  glVertex3d(g_robot_center[0], g_robot_center[1] + g_robot_max_size * 0.1, g_robot_center[2]);  // Y轴 - 绿色
+  glColor3f(0, 0, 1); 
+  glVertex3d(g_robot_center[0], g_robot_center[1], g_robot_center[2]); 
+  glVertex3d(g_robot_center[0], g_robot_center[1], g_robot_center[2] + g_robot_max_size * 0.1);  // Z轴 - 蓝色
+  glEnd();
+  glLineWidth(1.0);
+  glEnable(GL_LIGHTING);
+  
+  // 绘制所有链接
+  std::vector<float> colors = {
+    0.8f, 0.2f, 0.2f,  // 红色
+    0.2f, 0.8f, 0.2f,  // 绿色
+    0.2f, 0.2f, 0.8f,  // 蓝色
+    0.8f, 0.8f, 0.2f,  // 黄色
+    0.8f, 0.2f, 0.8f,  // 紫色
+    0.2f, 0.8f, 0.8f,  // 青色
+  };
+  
+  int color_idx = 0;
+  for (const auto& [link_name, objects] : g_link_collision_objects) {
+    float r = colors[color_idx % (colors.size() / 3) * 3];
+    float g = colors[color_idx % (colors.size() / 3) * 3 + 1];
+    float b = colors[color_idx % (colors.size() / 3) * 3 + 2];
+    color_idx++;
+    
+    for (const auto& obj : objects) {
+      DrawGeometry(obj->collisionGeometry(), obj->getTransform(), r, g, b);
+    }
+  }
+  
+  glutSwapBuffers();
+  
+  // 如果需要在第一次显示后保存图片
+  if (!g_image_saved && !g_save_image_path.empty()) {
+    // 确保所有渲染命令都执行完成
+    glFinish();
+    // 保存截图
+    SaveScreenshot(g_save_image_path.c_str(), g_window_width, g_window_height);
+    g_image_saved = true;
+  }
+}
+
+/**
+ * 鼠标按键回调函数
+ */
+void MouseCallback(int button, int state, int x, int y) {
+  if (state == GLUT_DOWN) {
+    g_mouse_button = button;
+    g_mouse_x = x;
+    g_mouse_y = y;
+  } else {
+    g_mouse_button = -1;
+  }
+  
+  // 鼠标滚轮（在某些GLUT实现中，button可能是3和4）
+  if (button == 3 || button == 4) {  // 滚轮向上/向下
+    double zoom_factor = (button == 3) ? 0.9 : 1.1;
+    g_camera_distance *= zoom_factor;
+    if (g_camera_distance < g_camera_distance_min) {
+      g_camera_distance = g_camera_distance_min;
+    }
+    if (g_camera_distance > g_camera_distance_max) {
+      g_camera_distance = g_camera_distance_max;
+    }
+    glutPostRedisplay();
+  }
+}
+
+/**
+ * 鼠标移动回调函数
+ */
+void MotionCallback(int x, int y) {
+  if (g_mouse_button == GLUT_LEFT_BUTTON) {
+    // 左键拖动：旋转视角
+    int dx = x - g_mouse_x;
+    int dy = y - g_mouse_y;
+    
+    g_camera_angle_x += dx * 0.01;
+    g_camera_angle_y += dy * 0.01;
+    
+    // 限制垂直角度，避免翻转
+    if (g_camera_angle_y > M_PI / 2 - 0.1) {
+      g_camera_angle_y = M_PI / 2 - 0.1;
+    }
+    if (g_camera_angle_y < -M_PI / 2 + 0.1) {
+      g_camera_angle_y = -M_PI / 2 + 0.1;
+    }
+    
+    g_mouse_x = x;
+    g_mouse_y = y;
+    
+    glutPostRedisplay();
+  } else if (g_mouse_button == GLUT_RIGHT_BUTTON) {
+    // 右键拖动：平移（可选功能，这里暂时不实现）
+  }
+}
+
+/**
+ * 键盘回调函数
+ */
+void KeyboardCallback(unsigned char key, int x, int y) {
+  switch (key) {
+    case 'q':
+    case 'Q':
+    case 27:  // ESC键
+      exit(0);
+      break;
+    case 'r':
+    case 'R':
+      // 重置视角
+      g_camera_angle_x = 0.0;
+      g_camera_angle_y = 0.5;
+      g_camera_distance = g_robot_max_size * 2.0;
+      glutPostRedisplay();
+      break;
+    case '+':
+    case '=':
+      // 放大
+      g_camera_distance *= 0.9;
+      if (g_camera_distance < g_camera_distance_min) {
+        g_camera_distance = g_camera_distance_min;
+      }
+      glutPostRedisplay();
+      break;
+    case '-':
+    case '_':
+      // 缩小
+      g_camera_distance *= 1.1;
+      if (g_camera_distance > g_camera_distance_max) {
+        g_camera_distance = g_camera_distance_max;
+      }
+      glutPostRedisplay();
+      break;
+  }
+}
+
+/**
+ * 窗口大小改变回调函数
+ */
+void ReshapeCallback(int width, int height) {
+  g_window_width = width;
+  g_window_height = height;
+  glViewport(0, 0, width, height);
+  glutPostRedisplay();
+}
+
+/**
+ * 交互式可视化机器人（窗口保持打开，可用鼠标控制）
+ */
+void ShowInteractiveRobotVisualization(
+    const std::map<std::string, std::vector<std::shared_ptr<fcl::CollisionObjectd>>>& link_collision_objects,
+    const std::string& save_image_path = "",
+    int window_width = 1920,
+    int window_height = 1080) {
+  
+  // 保存机器人数据到全局变量
+  g_link_collision_objects = link_collision_objects;
+  g_save_image_path = save_image_path;
+  g_image_saved = false;
+  
+  // 计算机器人边界框
+  fcl::Vector3d min_bound, max_bound;
+  ComputeRobotBounds(link_collision_objects, min_bound, max_bound);
+  
+  // 计算中心点和尺寸
+  g_robot_center = (min_bound + max_bound) * 0.5;
+  fcl::Vector3d size = max_bound - min_bound;
+  g_robot_max_size = std::max({size[0], size[1], size[2]});
+  if (g_robot_max_size < 0.1) {
+    g_robot_max_size = 1.0;
+  }
+  
+  // 初始化相机距离
+  g_camera_distance = g_robot_max_size * 2.0;
+  g_camera_distance_min = g_robot_max_size * 0.1;
+  g_camera_distance_max = g_robot_max_size * 10.0;
+  
+  // 初始化OpenGL（只初始化一次）
+  static bool glut_initialized = false;
+  if (!glut_initialized) {
+    int argc = 1;
+    char* argv[] = {(char*)"self_collision_check"};
+    glutInit(&argc, argv);
+    glut_initialized = true;
+  }
+  
+  glutInitDisplayMode(GLUT_RGB | GLUT_DEPTH | GLUT_DOUBLE);
+  glutInitWindowSize(window_width, window_height);
+  glutInitWindowPosition(100, 100);
+  
+  int window_id = glutCreateWindow("Robot Visualization - 鼠标左键拖动旋转视角，滚轮缩放，Q/ESC退出，R重置视角");
+  
+  if (window_id == 0) {
+    std::cerr << "错误: 无法创建GLUT窗口" << std::endl;
+    return;
+  }
+  
+  glEnable(GL_DEPTH_TEST);
+  glClearColor(1.0, 1.0, 1.0, 1.0);  // 白色背景
+  
+  // 注册回调函数
+  glutDisplayFunc(DisplayCallback);
+  glutMouseFunc(MouseCallback);
+  glutMotionFunc(MotionCallback);
+  glutKeyboardFunc(KeyboardCallback);
+  glutReshapeFunc(ReshapeCallback);
+  
+  g_window_width = window_width;
+  g_window_height = window_height;
+  
+  std::cout << "\n=== 交互式可视化窗口已打开 ===" << std::endl;
+  if (!save_image_path.empty()) {
+    std::cout << "注意: 窗口打开后将自动保存图片到: " << save_image_path << std::endl;
+  }
+  std::cout << "操作说明:" << std::endl;
+  std::cout << "  - 鼠标左键拖动: 旋转视角" << std::endl;
+  std::cout << "  - 鼠标滚轮: 缩放" << std::endl;
+  std::cout << "  - +/- 键: 缩放" << std::endl;
+  std::cout << "  - R 键: 重置视角" << std::endl;
+  std::cout << "  - Q/ESC 键: 退出" << std::endl;
+  std::cout << "==============================\n" << std::endl;
+  
+  // 确保窗口可见
+  glutSetWindow(window_id);
+  
+  // 触发第一次显示（这样可以在显示后保存图片）
+  glutPostRedisplay();
+  
+  // 进入主循环，保持窗口打开（这是一个阻塞调用，直到窗口关闭）
+  glutMainLoop();
+}
+
+#endif  // ENABLE_VISUALIZATION
+
+}  // namespace
+
+int main(int argc, char** argv) {
+  if (argc < 2) {
+    std::cerr << "用法: " << argv[0] << " <URDF文件路径> [关节角度1] [关节角度2] ... [选项]" << std::endl;
+    std::cerr << "示例: " << argv[0] << " ../test_urdf_parser/assets/RML63_6FI.urdf 0.5 0.3" << std::endl;
+    std::cerr << "示例: " << argv[0] << " ../test_urdf_parser/assets/RML63_6FI.urdf 0.5 0.3 --save-image robot_pose.png" << std::endl;
+    std::cerr << "示例: " << argv[0] << " ../test_urdf_parser/assets/RML63_6FI.urdf 0.5 0.3 --show" << std::endl;
+    std::cerr << "注意: 关节角度以弧度为单位。如果不提供关节角度，将使用零位配置。" << std::endl;
+#ifdef ENABLE_VISUALIZATION
+    std::cerr << "选项:" << std::endl;
+    std::cerr << "  --save-image <文件>  : 保存机器人的3D可视化图片（需要OpenGL支持）" << std::endl;
+    std::cerr << "  --show / --interactive: 显示交互式可视化窗口（可用鼠标控制视角）" << std::endl;
+    std::cerr << "                        如果使用 --save-image，保存后会自动显示交互式窗口" << std::endl;
+#endif
+    return EXIT_FAILURE;
+  }
+
+  // 解析命令行参数
+  std::string urdf_path;
+  std::string output_image_path;
+  bool show_interactive = false;
+  int joint_arg_start = 2;
+  int joint_arg_end = argc;
+  
+  // 查找命令行选项
+  for (int i = 1; i < argc; ++i) {
+    std::string arg = argv[i];
+    if (arg == "--save-image" || arg == "-o") {
+      if (i + 1 < argc) {
+        output_image_path = argv[i + 1];
+        joint_arg_end = std::min(joint_arg_end, i);  // 关节参数在此选项之前
+        i++;  // 跳过下一个参数（文件路径）
+      } else {
+        std::cerr << "错误: --save-image 选项需要指定输出文件路径" << std::endl;
+        return EXIT_FAILURE;
+      }
+    } else if (arg == "--show" || arg == "--interactive" || arg == "-s") {
+      show_interactive = true;
+      joint_arg_end = std::min(joint_arg_end, i);  // 关节参数在此选项之前
+    }
+  }
+  
+  urdf_path = argv[1];
+  
+  try {
+    // ========== 第一步: 解析URDF文件 ==========
+    std::cout << "=== 步骤 1: 解析URDF文件 ===" << std::endl;
+    std::cout << "读取URDF文件: " << urdf_path << std::endl;
+    
+    const std::string urdf_xml = ReadFileToString(urdf_path);
+    auto urdf_model = urdf::UrdfModel::fromUrdfStr(urdf_xml);
+    
+    if (!urdf_model) {
+      std::cerr << "错误: 解析 URDF 失败。" << std::endl;
+      return EXIT_FAILURE;
+    }
+
+    std::cout << "成功解析URDF!" << std::endl;
+    std::cout << "机器人名称: " << urdf_model->getName() << std::endl;
+    std::cout << "链接数量: " << urdf_model->link_map.size() << std::endl;
+    std::cout << "关节数量: " << urdf_model->joint_map.size() << std::endl;
+
+    // ========== 第二步: 构建RBDL模型 ==========
+    std::cout << "\n=== 步骤 2: 构建RBDL模型 ===" << std::endl;
+    
+    rbdl_check_api_version(RBDL_API_VERSION);
+    
+    Model rbdl_model;
+    
+    try {
+      BuildRBDLModelFromURDF(rbdl_model, urdf_model, false);
+      std::cout << "成功构建RBDL模型!" << std::endl;
+    } catch (const std::exception& e) {
+      std::cerr << "错误: 构建RBDL模型失败: " << e.what() << std::endl;
+      return EXIT_FAILURE;
+    }
+    
+    std::cout << "自由度 (q_size): " << rbdl_model.q_size << std::endl;
+
+    // ========== 第三步: 设置关节角度 ==========
+    std::cout << "\n=== 步骤 3: 设置关节角度 ===" << std::endl;
+    
+    VectorNd Q = VectorNd::Zero(rbdl_model.q_size);
+    
+    int num_joints_from_args = joint_arg_end - joint_arg_start;
+    if (num_joints_from_args > 0) {
+      int num_joints_to_set = std::min(num_joints_from_args, static_cast<int>(rbdl_model.q_size));
+      std::cout << "设置 " << num_joints_to_set << " 个关节角度:" << std::endl;
+      
+      for (int i = 0; i < num_joints_to_set; ++i) {
+        Q[i] = std::stod(argv[joint_arg_start + i]);
+        std::cout << "  Q[" << i << "] = " << Q[i] << " rad (" 
+                  << Q[i] * 180.0 / M_PI << " deg)" << std::endl;
+      }
+    } else {
+      std::cout << "未提供关节角度，使用零位配置 (所有关节角度为0)。" << std::endl;
+    }
+
+    // ========== 第四步: 计算正向运动学 ==========
+    std::cout << "\n=== 步骤 4: 计算正向运动学 (FK) ===" << std::endl;
+    
+    UpdateKinematicsCustom(rbdl_model, &Q, nullptr, nullptr);
+    
+    // 存储每个link的位姿
+    std::map<std::string, std::pair<Vector3d, Matrix3d>> link_poses;
+    
+    // 首先处理根链接，根链接在base坐标系中的位姿是单位变换
+    // 注意：RBDL中body_id=0是固定的"ROOT" body，真正的根链接是body_id=1
+    // 但我们直接使用URDF的根链接名称来获取
+    auto urdf_root_link = urdf_model->getRoot();
+    if (urdf_root_link) {
+      std::string root_link_name = urdf_root_link->name;
+      // 尝试从RBDL获取根链接的body_id（因为0是固定的ROOT）
+      unsigned int root_body_id = rbdl_model.GetBodyId(root_link_name.c_str());
+      if (root_body_id != std::numeric_limits<unsigned int>::max()) {
+        // 根链接在base坐标系中的位姿：位置为0，旋转为单位矩阵
+        link_poses[root_link_name] = std::make_pair(Vector3d::Zero(), Matrix3d::Identity());
+        std::cout << "添加根链接位姿: " << root_link_name << " (body_id = " << root_body_id << ")" << std::endl;
+      } else {
+        std::cout << "警告: 在RBDL模型中未找到根链接: " << root_link_name << std::endl;
+      }
+    } else {
+      std::cout << "警告: URDF模型中没有根链接" << std::endl;
+    }
+    
+    // 处理其他链接（从body_id = 1开始）
+    for (unsigned int body_id = 1; body_id < rbdl_model.mBodies.size(); ++body_id) {
+      std::string body_name = "";
+      for (const auto& [name, id] : rbdl_model.mBodyNameMap) {
+        if (id == body_id) {
+          body_name = name;
+          break;
+        }
+      }
+      
+      if (body_name.empty()) {
+        continue;
+      }
+      
+      Vector3d link_origin_in_base = Vector3d::Zero();
+      Vector3d link_position = CalcBodyToBaseCoordinates(
+          rbdl_model, Q, body_id, link_origin_in_base, false);
+      
+      Matrix3d link_orientation = CalcBodyWorldOrientation(
+          rbdl_model, Q, body_id, false);
+      
+      link_poses[body_name] = std::make_pair(link_position, link_orientation);
+    }
+    
+    std::cout << "计算了 " << link_poses.size() << " 个链接的位姿（包括根链接）" << std::endl;
+
+    // ========== 第五步: 构建碰撞几何体 ==========
+    std::cout << "\n=== 步骤 5: 构建碰撞几何体 ===" << std::endl;
+    
+    // 存储每个link的碰撞对象
+    std::map<std::string, std::vector<std::shared_ptr<fcl::CollisionObjectd>>> link_collision_objects;
+    
+    // 构建相邻关系（用于排除相邻关节的碰撞检测）
+    std::map<std::string, std::set<std::string>> adjacent_links;
+    
+    for (const auto& [joint_name, joint] : urdf_model->joint_map) {
+      if (joint->parent_link_name != joint->child_link_name) {
+        adjacent_links[joint->parent_link_name].insert(joint->child_link_name);
+        adjacent_links[joint->child_link_name].insert(joint->parent_link_name);
+      }
+    }
+    
+    for (const auto& [link_name, link] : urdf_model->link_map) {
+      if (link_poses.find(link_name) == link_poses.end()) {
+        std::cout << "跳过链接 " << link_name << " (没有位姿)" << std::endl;
+        continue;  // 跳过没有位姿的link
+      }
+      
+      // 获取link的位姿
+      const auto& [link_position, link_orientation] = link_poses[link_name];
+      fcl::Transform3d link_tf = ConvertRBDLPoseToFCL(link_position, link_orientation);
+      
+      // 处理该link的所有碰撞几何体
+      if (link->collisions.empty()) {
+        std::cout << "链接 " << link_name << " 没有碰撞几何体" << std::endl;
+      } else {
+        std::cout << "处理链接 " << link_name << " 的 " << link->collisions.size() << " 个碰撞几何体" << std::endl;
+      }
+      
+      for (const auto& collision : link->collisions) {
+        if (!collision->geometry.has_value()) {
+          std::cout << "  跳过碰撞几何体 (没有geometry)" << std::endl;
+          continue;
+        }
+        
+        auto fcl_geom = ConvertURDFGeometryToFCL(collision->geometry.value(), urdf_path);
+        if (!fcl_geom) {
+          std::cout << "  警告: 链接 " << link_name << " 的碰撞几何体转换失败" << std::endl;
+          continue;
+        }
+        
+        // 计算碰撞几何体相对于link的变换
+        fcl::Transform3d collision_local_tf = ConvertURDFTransformToFCL(collision->origin);
+        
+        // 组合变换：link位姿 * 碰撞几何体局部变换
+        fcl::Transform3d collision_global_tf = link_tf * collision_local_tf;
+        
+        // 创建碰撞对象
+        auto collision_obj = std::make_shared<fcl::CollisionObjectd>(fcl_geom, collision_global_tf);
+        link_collision_objects[link_name].push_back(collision_obj);
+        std::cout << "  成功创建碰撞对象" << std::endl;
+      }
+      
+      if (link_collision_objects[link_name].empty()) {
+        std::cout << "警告: 链接 " << link_name << " 最终没有有效的碰撞对象" << std::endl;
+      }
+    }
+    
+    std::cout << "构建了 " << link_collision_objects.size() << " 个链接的碰撞对象" << std::endl;
+    for (const auto& [link_name, objects] : link_collision_objects) {
+      std::cout << "  - " << link_name << ": " << objects.size() << " 个碰撞对象" << std::endl;
+    }
+
+    // ========== 第六步: 执行自碰撞检测 ==========
+    std::cout << "\n=== 步骤 6: 执行自碰撞检测 ===" << std::endl;
+    
+    fcl::CollisionRequestd request;
+    request.enable_contact = true;
+    request.num_max_contacts = 10;
+    
+    bool has_collision = false;
+    int collision_count = 0;
+    
+    // 遍历所有link对
+    for (auto it1 = link_collision_objects.begin(); it1 != link_collision_objects.end(); ++it1) {
+      const std::string& link1_name = it1->first;
+      
+      for (auto it2 = std::next(it1); it2 != link_collision_objects.end(); ++it2) {
+        const std::string& link2_name = it2->first;
+        
+        // 跳过相邻链接
+        if (adjacent_links[link1_name].count(link2_name) > 0) {
+          continue;
+        }
+        
+        // 检测link1和link2的所有碰撞几何体对
+        for (const auto& obj1 : it1->second) {
+          for (const auto& obj2 : it2->second) {
+            fcl::CollisionResultd result;
+            fcl::collide(obj1->collisionGeometry().get(), obj1->getTransform(), 
+                   obj2->collisionGeometry().get(), obj2->getTransform(), 
+                   request, result);
+            
+            if (result.isCollision()) {
+              has_collision = true;
+              collision_count++;
+              
+              std::cout << "碰撞检测: " << link1_name << " <-> " << link2_name << std::endl;
+              std::cout << "  接触点数量: " << result.numContacts() << std::endl;
+              
+              if (result.numContacts() > 0) {
+                const auto& contact = result.getContact(0);
+                std::cout << "  第一个接触点位置: [" 
+                          << contact.pos[0] << ", " 
+                          << contact.pos[1] << ", " 
+                          << contact.pos[2] << "]" << std::endl;
+              }
+            }
+          }
+        }
+      }
+    }
+    
+    // ========== 输出结果 ==========
+    std::cout << "\n=== 碰撞检测结果 ===" << std::endl;
+    if (has_collision) {
+      std::cout << "检测到自碰撞！碰撞对数: " << collision_count << std::endl;
+    } else {
+      std::cout << "未检测到自碰撞。" << std::endl;
+    }
+    
+    // ========== 显示交互式可视化窗口（如果指定了 --show 或 --save-image） ==========
+#ifdef ENABLE_VISUALIZATION
+    if (show_interactive || !output_image_path.empty()) {
+      try {
+        // 如果指定了保存图片路径，会在窗口显示后自动保存
+        ShowInteractiveRobotVisualization(link_collision_objects, output_image_path);
+      } catch (const std::exception& e) {
+        std::cerr << "警告: 显示交互式可视化失败: " << e.what() << std::endl;
+      }
+    }
+#else
+    if (!output_image_path.empty() || show_interactive) {
+      std::cerr << "\n警告: 可视化功能未启用（未找到OpenGL/GLUT）。无法显示可视化。" << std::endl;
+    }
+#endif
+    
+    return has_collision ? EXIT_FAILURE : EXIT_SUCCESS;
+    
+  } catch (const std::exception& e) {
+    std::cerr << "错误: " << e.what() << std::endl;
+    return EXIT_FAILURE;
+  }
+}
+
